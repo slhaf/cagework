@@ -13,6 +13,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -93,6 +94,115 @@ static inline void
 output_layout_remove(struct cg_output *output)
 {
 	wlr_output_layout_remove(output->server->output_layout, output->wlr_output);
+}
+
+struct wlr_output *
+output_by_name(struct cg_server *server, const char *name)
+{
+	struct wlr_output_layout_output *entry;
+	wl_list_for_each (entry, &server->output_layout->outputs, link) {
+		if (entry->output->enabled && strcmp(entry->output->name, name) == 0) {
+			return entry->output;
+		}
+	}
+	return NULL;
+}
+
+struct wlr_output *
+output_dual_target(struct cg_server *server, bool right)
+{
+	struct wlr_output_layout_output *entry, *leftmost = NULL, *next = NULL;
+	struct wlr_output *named_left = NULL, *named_right = NULL;
+	wl_list_for_each (entry, &server->output_layout->outputs, link) {
+		if (server->dual.left && strcmp(entry->output->name, server->dual.left) == 0) {
+			named_left = entry->output;
+		}
+		if (server->dual.right && strcmp(entry->output->name, server->dual.right) == 0) {
+			named_right = entry->output;
+		}
+		if (!leftmost || entry->x < leftmost->x ||
+		    (entry->x == leftmost->x && entry->y < leftmost->y)) {
+			next = leftmost;
+			leftmost = entry;
+		} else if (!next || entry->x < next->x || (entry->x == next->x && entry->y < next->y)) {
+			next = entry;
+		}
+	}
+	if (right && named_right) {
+		return named_right;
+	}
+	if (!right && named_left) {
+		return named_left;
+	}
+	struct wlr_output *other = right ? named_left : named_right;
+	if (leftmost && leftmost->output == other && next) {
+		return next->output;
+	}
+	if (right && !other && next) {
+		return next->output;
+	}
+	return leftmost ? leftmost->output : NULL;
+}
+
+struct wlr_output *
+output_primary_target(struct cg_server *server)
+{
+	if (server->dual.primary) {
+		struct wlr_output *primary = output_by_name(server, server->dual.primary);
+		if (primary) {
+			return primary;
+		}
+	}
+	return output_dual_target(server, false);
+}
+
+static void
+output_arrange_named_pair(struct cg_server *server)
+{
+	if (server->dual.order_count) {
+		int x = 0;
+		for (size_t i = 0; i < server->dual.order_count; i++) {
+			struct wlr_output *output = output_by_name(server, server->dual.order[i]);
+			if (output) {
+				int width, height;
+				wlr_output_effective_resolution(output, &width, &height);
+				output_layout_add(output->data, x, 0);
+				x += width;
+			}
+		}
+		struct cg_output *entry;
+		wl_list_for_each_reverse (entry, &server->outputs, link) {
+			struct wlr_output *output = entry->wlr_output;
+			if (!output->enabled || !wlr_output_layout_get(server->output_layout, output)) {
+				continue;
+			}
+			bool assigned = false;
+			for (size_t i = 0; i < server->dual.order_count; i++) {
+				assigned |= strcmp(output->name, server->dual.order[i]) == 0;
+			}
+			if (!assigned) {
+				int width, height;
+				wlr_output_effective_resolution(output, &width, &height);
+				output_layout_add(entry, x, 0);
+				x += width;
+			}
+		}
+		return;
+	}
+	if (!server->dual.left) {
+		return;
+	}
+	struct wlr_output *left = output_dual_target(server, false);
+	struct wlr_output *right = output_dual_target(server, true);
+	if (!left || !right || left == right ||
+	    (strcmp(left->name, server->dual.left) != 0 &&
+	     strcmp(right->name, server->dual.right) != 0)) {
+		return;
+	}
+	int width, height;
+	wlr_output_effective_resolution(left, &width, &height);
+	output_layout_add(left->data, 0, 0);
+	output_layout_add(right->data, width, 0);
 }
 
 static void
@@ -310,6 +420,7 @@ handle_new_output(struct wl_listener *listener, void *data)
 		output_layout_add_auto(output);
 	}
 
+	output_arrange_named_pair(output->server);
 	view_position_all(output->server);
 	update_output_manager_config(output->server);
 }

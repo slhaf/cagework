@@ -10,9 +10,14 @@ cage - a Wayland kiosk compositor
 
 # DESCRIPTION
 
-Cage runs a single, maximized application. Cage can run multiple applications,
-but only a single one is visible at any point in time. User interaction and
-activities outside the scope of the running application are prevented.
+Cage runs a maximized application. Separate two commands with *--next* to
+open them on separate outputs. The second command runs directly and its
+windows go on the right. Alt+Tab switches sides.
+By default Cage starts the command in a terminal. It checks _CAGE_TERMINAL_,
+the user's terminal.conf, _TERMINAL_, then installed Kitty, foot and Alacritty.
+It uses the user D-Bus to start or connect Fcitx5 and enables VT switching.
+Alt+Escape exits Cage even if the terminal is unresponsive.
+Use *-R* to start the application directly.
 
 # OPTIONS
 
@@ -33,10 +38,40 @@ activities outside the scope of the running application are prevented.
 *-s*
 	Allow VT switching
 
+*-R*
+	Run the application directly without starting a terminal, as in
+	original Cage. Use *-s* to enable VT switching in this mode.
+
+*-2* <right-app-id>
+	With *--next*, override automatic routing: the specified Wayland app
+	ID or XWayland class goes on the right.
+
+*-O* <left,right>
+	Set the output names for dual mode, overriding *cage/outputs.conf*.
+	Dual mode refuses to start either command if the configured pair, or
+	two active outputs when no pair is configured, is unavailable.
+
+*--setup-outputs*
+	Run on its own in a TTY. Scan connected DRM outputs and choose both
+	sides by number to save *cage/outputs.conf*.
+
+*--route-apps*
+	After *--*, give one or more sections *OUTPUT gui|terminal COMMAND*,
+	separated by *--next*. Every assigned output must be active before
+	any applications start. Unassigned outputs are not required.
+
 *-v*
 	Show the version number and exit.
 
 # ENVIRONMENT
+
+_CAGE_TERMINAL_
+	Override the terminal used for this run. Pass one executable name or path,
+	not a shell command. _TERMINAL_ is the lower-priority desktop preference.
+
+_XDG_CONFIG_HOME_
+	Look for *cage/terminal.conf* and *cage/outputs.conf* here, or in
+	*$HOME/.config* if unset.
 
 _DISPLAY_
 	If compiled with Xwayland support, this will be set to the name of the

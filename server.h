@@ -13,6 +13,10 @@
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/util/log.h>
 
+#include "dual.h"
+#include "terminal.h"
+#include "text_input.h"
+
 #if CAGE_HAS_XWAYLAND
 #include <wlr/xwayland.h>
 #endif
@@ -32,12 +36,14 @@ struct cg_server {
 	struct wl_listener display_destroy;
 
 	struct cg_seat *seat;
+	struct cg_text_input_relay text_input;
 	struct wlr_idle_notifier_v1 *idle;
 	struct wlr_idle_inhibit_manager_v1 *idle_inhibit_v1;
 	struct wl_listener new_idle_inhibitor_v1;
 	struct wl_list inhibitors;
 
 	enum cg_multi_output_mode output_mode;
+	struct cg_dual dual;
 	struct wlr_output_layout *output_layout;
 	struct wlr_scene_output_layout *scene_output_layout;
 
@@ -77,6 +83,12 @@ struct cg_server {
 
 	bool xdg_decoration;
 	bool allow_vt_switch;
+	bool terminal_mode;
+	bool right_terminal;
+	bool safe_launch;
+	bool span_outputs;
+	struct cg_terminal terminal;
+	bool force_exit;
 	bool enable_xwayland;
 	bool return_app_code;
 	bool terminated;

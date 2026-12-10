@@ -53,6 +53,26 @@ get_geometry(struct cg_view *view, int *width_out, int *height_out)
 	*height_out = xsurface->surface->current.height;
 }
 
+static const char *
+get_app_id(struct cg_view *view)
+{
+	struct wlr_xwayland_surface *surface = xwayland_view_from_view(view)->xwayland_surface;
+	while (surface->parent) {
+		surface = surface->parent;
+	}
+	return surface->class;
+}
+
+static pid_t
+get_pid(struct cg_view *view)
+{
+	struct wlr_xwayland_surface *surface = xwayland_view_from_view(view)->xwayland_surface;
+	while (surface->parent) {
+		surface = surface->parent;
+	}
+	return surface->pid;
+}
+
 static bool
 is_primary(struct cg_view *view)
 {
@@ -171,6 +191,8 @@ handle_xwayland_surface_destroy(struct wl_listener *listener, void *data)
 
 static const struct cg_view_impl xwayland_view_impl = {
 	.get_title = get_title,
+	.get_app_id = get_app_id,
+	.get_pid = get_pid,
 	.get_geometry = get_geometry,
 	.is_primary = is_primary,
 	.is_transient_for = is_transient_for,

@@ -92,9 +92,12 @@ endif
 
 cage_sources = [
   'cage.c',
+  'dual.c',
   'idle_inhibit_v1.c',
   'output.c',
   'seat.c',
+  'terminal.c',
+  'text_input.c',
   'view.c',
   'xdg_shell.c',
   configure_file(input: 'config.h.in',

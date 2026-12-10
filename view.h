@@ -40,6 +40,8 @@ struct cg_view {
 
 struct cg_view_impl {
 	char *(*get_title)(struct cg_view *view);
+	const char *(*get_app_id)(struct cg_view *view);
+	pid_t (*get_pid)(struct cg_view *view);
 	void (*get_geometry)(struct cg_view *view, int *width_out, int *height_out);
 	bool (*is_primary)(struct cg_view *view);
 	bool (*is_transient_for)(struct cg_view *child, struct cg_view *parent);
@@ -53,6 +55,10 @@ char *view_get_title(struct cg_view *view);
 bool view_is_primary(struct cg_view *view);
 bool view_is_transient_for(struct cg_view *child, struct cg_view *parent);
 void view_activate(struct cg_view *view, bool activate);
+bool view_on_right(struct cg_view *view);
+size_t view_route_index(struct cg_view *view);
+struct wlr_output *view_output(struct cg_view *view);
+void view_layout_box(struct cg_view *view, struct wlr_box *box);
 void view_position(struct cg_view *view);
 void view_position_all(struct cg_server *server);
 void view_unmap(struct cg_view *view);

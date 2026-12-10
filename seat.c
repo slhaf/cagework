@@ -105,7 +105,7 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
 
 		/* Focus that client if the button was pressed and
 		   it has no open dialogs. */
-		if (view && !view_is_transient_for(current, view)) {
+		if (view && (!current || !view_is_transient_for(current, view))) {
 			seat_set_focus(seat, view);
 		}
 	}
@@ -246,10 +246,18 @@ handle_virtual_pointer(struct wl_listener *listener, void *data)
 }
 
 static void
-handle_modifier_event(struct wlr_keyboard *keyboard, struct cg_seat *seat)
+handle_modifier_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, struct wl_client *virtual_client)
 {
-	wlr_seat_set_keyboard(seat->seat, keyboard);
-	wlr_seat_keyboard_notify_modifiers(seat->seat, &keyboard->modifiers);
+	struct cg_text_input_relay *relay = &seat->server->text_input;
+	if (relay->active && relay->method->keyboard_grab &&
+	    virtual_client != wl_resource_get_client(relay->method->resource)) {
+		struct wlr_input_method_keyboard_grab_v2 *grab = relay->method->keyboard_grab;
+		wlr_input_method_keyboard_grab_v2_set_keyboard(grab, keyboard);
+		wlr_input_method_keyboard_grab_v2_send_modifiers(grab, &keyboard->modifiers);
+	} else {
+		wlr_seat_set_keyboard(seat->seat, keyboard);
+		wlr_seat_keyboard_notify_modifiers(seat->seat, &keyboard->modifiers);
+	}
 
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
 }
@@ -257,6 +265,37 @@ handle_modifier_event(struct wlr_keyboard *keyboard, struct cg_seat *seat)
 static bool
 handle_keybinding(struct cg_server *server, xkb_keysym_t sym)
 {
+	if (sym == XKB_KEY_Tab && server->dual.enabled) {
+		struct cg_view *focused = seat_get_focus(server->seat);
+		struct cg_view *view;
+		if (server->dual.explicit_routes) {
+			size_t count = server->dual.count;
+			size_t current = focused ? view_route_index(focused) : count - 1;
+			for (size_t offset = 1; offset < count + !focused; offset++) {
+				size_t index = (current + offset) % count;
+				wl_list_for_each (view, &server->views, link) {
+					if (view_route_index(view) == index && view_output(view)) {
+						seat_set_focus(server->seat, view);
+						return true;
+					}
+				}
+			}
+			return true;
+		}
+		wl_list_for_each (view, &server->views, link) {
+			if (!focused || view_on_right(focused) != view_on_right(view)) {
+				seat_set_focus(server->seat, view);
+				wlr_log(WLR_DEBUG, "Dual focus moved %s", view_on_right(view) ? "right" : "left");
+				break;
+			}
+		}
+		return true;
+	}
+	if (sym == XKB_KEY_Escape && (server->terminal_mode || server->dual.enabled || server->safe_launch)) {
+		server->force_exit = true;
+		server_terminate(server);
+		return true;
+	}
 #ifdef DEBUG
 	if (sym == XKB_KEY_Escape) {
 		server_terminate(server);
@@ -280,7 +319,7 @@ handle_keybinding(struct cg_server *server, xkb_keysym_t sym)
 }
 
 static void
-handle_key_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, void *data)
+handle_key_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, struct wl_client *virtual_client, void *data)
 {
 	struct wlr_keyboard_key_event *event = data;
 
@@ -302,9 +341,18 @@ handle_key_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, void *data
 	}
 
 	if (!handled) {
-		/* Otherwise, we pass it along to the client. */
-		wlr_seat_set_keyboard(seat->seat, keyboard);
-		wlr_seat_keyboard_notify_key(seat->seat, event->time_msec, event->keycode, event->state);
+		struct cg_text_input_relay *relay = &seat->server->text_input;
+		/* The input method may forward unhandled keys through its own
+		 * virtual keyboard. Sending those back to it would loop. */
+		if (relay->active && relay->method->keyboard_grab &&
+		    virtual_client != wl_resource_get_client(relay->method->resource)) {
+			struct wlr_input_method_keyboard_grab_v2 *grab = relay->method->keyboard_grab;
+			wlr_input_method_keyboard_grab_v2_set_keyboard(grab, keyboard);
+			wlr_input_method_keyboard_grab_v2_send_key(grab, event->time_msec, event->keycode, event->state);
+		} else {
+			wlr_seat_set_keyboard(seat->seat, keyboard);
+			wlr_seat_keyboard_notify_key(seat->seat, event->time_msec, event->keycode, event->state);
+		}
 	}
 
 	wlr_idle_notifier_v1_notify_activity(seat->server->idle, seat->seat);
@@ -314,26 +362,26 @@ static void
 handle_keyboard_group_key(struct wl_listener *listener, void *data)
 {
 	struct cg_keyboard_group *cg_group = wl_container_of(listener, cg_group, key);
-	handle_key_event(&cg_group->wlr_group->keyboard, cg_group->seat, data);
+	handle_key_event(&cg_group->wlr_group->keyboard, cg_group->seat, cg_group->virtual_client, data);
 }
 
 static void
 handle_keyboard_group_modifiers(struct wl_listener *listener, void *data)
 {
 	struct cg_keyboard_group *group = wl_container_of(listener, group, modifiers);
-	handle_modifier_event(&group->wlr_group->keyboard, group->seat);
+	handle_modifier_event(&group->wlr_group->keyboard, group->seat, group->virtual_client);
 }
 
 static void
-cg_keyboard_group_add(struct wlr_keyboard *keyboard, struct cg_seat *seat, bool virtual)
+cg_keyboard_group_add(struct wlr_keyboard *keyboard, struct cg_seat *seat, struct wl_client *virtual_client)
 {
 	/* We apparently should not group virtual keyboards,
 	 * so create a new group with it
 	 */
-	if (!virtual) {
+	if (!virtual_client) {
 		struct cg_keyboard_group *group;
 		wl_list_for_each (group, &seat->keyboard_groups, link) {
-			if (group->is_virtual)
+			if (group->virtual_client)
 				continue;
 			struct wlr_keyboard_group *wlr_group = group->wlr_group;
 			if (wlr_keyboard_group_add_keyboard(wlr_group, keyboard)) {
@@ -351,7 +399,7 @@ cg_keyboard_group_add(struct wlr_keyboard *keyboard, struct cg_seat *seat, bool 
 		return;
 	}
 	cg_group->seat = seat;
-	cg_group->is_virtual = virtual;
+	cg_group->virtual_client = virtual_client;
 	cg_group->wlr_group = wlr_keyboard_group_create();
 	if (cg_group->wlr_group == NULL) {
 		wlr_log(WLR_ERROR, "Failed to create wlr keyboard group.");
@@ -394,7 +442,7 @@ keyboard_group_destroy(struct cg_keyboard_group *keyboard_group)
 }
 
 static void
-handle_new_keyboard(struct cg_seat *seat, struct wlr_keyboard *keyboard, bool virtual)
+handle_new_keyboard(struct cg_seat *seat, struct wlr_keyboard *keyboard, struct wl_client *virtual_client)
 {
 	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 	if (!context) {
@@ -415,7 +463,7 @@ handle_new_keyboard(struct cg_seat *seat, struct wlr_keyboard *keyboard, bool vi
 	xkb_context_unref(context);
 	wlr_keyboard_set_repeat_info(keyboard, 25, 600);
 
-	cg_keyboard_group_add(keyboard, seat, virtual);
+	cg_keyboard_group_add(keyboard, seat, virtual_client);
 
 	wlr_seat_set_keyboard(seat->seat, keyboard);
 }
@@ -431,7 +479,7 @@ handle_virtual_keyboard(struct wl_listener *listener, void *data)
 	/* TODO: If multiple seats are supported, check keyboard->seat
 	 * to select the appropriate one */
 
-	handle_new_keyboard(seat, wlr_keyboard, true);
+	handle_new_keyboard(seat, wlr_keyboard, wl_resource_get_client(keyboard->resource));
 	update_capabilities(seat);
 }
 
@@ -443,7 +491,7 @@ handle_new_input(struct wl_listener *listener, void *data)
 
 	switch (device->type) {
 	case WLR_INPUT_DEVICE_KEYBOARD:
-		handle_new_keyboard(seat, wlr_keyboard_from_input_device(device), false);
+		handle_new_keyboard(seat, wlr_keyboard_from_input_device(device), NULL);
 		break;
 	case WLR_INPUT_DEVICE_POINTER:
 		handle_new_pointer(seat, wlr_pointer_from_input_device(device));
@@ -960,6 +1008,10 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
 
 	if (prev_view) {
 		view_activate(prev_view, false);
+	}
+
+	if (server->dual.enabled) {
+		wlr_scene_node_raise_to_top(&view->scene_tree->node);
 	}
 
 	/* Move the view to the front, but only if it isn't a

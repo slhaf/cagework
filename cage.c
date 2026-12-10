@@ -12,9 +12,11 @@
 
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -169,6 +171,13 @@ spawn_primary_client(struct cg_server *server, char *argv[], pid_t *pid_out, str
 		sigprocmask(SIG_SETMASK, &set, NULL);
 		/* Close read, we only need write in the primary client process. */
 		close(fd[0]);
+		if (server->terminal_mode || server->safe_launch) {
+			terminal_start_input_method();
+		}
+		if (server->terminal_mode) {
+			terminal_exec(&server->terminal, argv);
+			_exit(1);
+		}
 		execvp(argv[0], argv);
 		/* execvp() returns only on failure */
 		wlr_log_errno(WLR_ERROR, "Failed to spawn client");
@@ -267,22 +276,56 @@ usage(FILE *file, const char *cage)
 		" -h\t Display this help message\n"
 		" -m extend Extend the display across all connected outputs (default)\n"
 		" -m last Use only the last connected output\n"
+		" -2 APP_ID Override which app ID belongs on the right\n"
+		" -O LEFT,RIGHT Name the outputs for dual mode\n"
+		" --setup-outputs Choose and save the left and right connectors from a TTY\n"
+		" --list-outputs List connected DRM connectors without starting Cage\n"
+		" --terminals MODE Choose terminal sides: left, right, both, or none (keeps safe exit)\n"
+		" --route-apps Use OUTPUT gui|terminal COMMAND sections separated by --next\n"
 		" -s\t Allow VT switching\n"
+		" -R\t Run the application directly (original kiosk mode)\n"
 		" -v\t Show the version number and exit\n"
 		" -x\t Disable XWayland\n"
 		"\n"
-		" Use -- when you want to pass arguments to APPLICATION\n",
+		" By default, run the command in a terminal; Alt+Esc exits Cage\n"
+		" Use -- when you want to pass arguments to APPLICATION\n"
+		" Separate two commands with --next to open them on separate outputs\n",
 		cage);
 }
 
 static bool
-parse_args(struct cg_server *server, int argc, char *argv[])
+parse_args(struct cg_server *server, int argc, char *argv[], int *split)
 {
 	server->enable_xwayland = true;
+	server->terminal_mode = true;
 
 	int c;
-	while ((c = getopt(argc, argv, "dDhm:svx")) != -1) {
+	const char *dual_outputs = NULL;
+	static const struct option options[] = {
+		{"terminals", required_argument, NULL, 256},
+		{"route-apps", no_argument, NULL, 257},
+		{0},
+	};
+	while ((c = getopt_long(argc, argv, "2:O:dDhm:sRvx", options, NULL)) != -1) {
 		switch (c) {
+		case 257:
+			server->dual.explicit_routes = true;
+			break;
+		case 256:
+			server->safe_launch = true;
+			server->terminal_mode = strcmp(optarg, "left") == 0 || strcmp(optarg, "both") == 0;
+			server->right_terminal = strcmp(optarg, "right") == 0 || strcmp(optarg, "both") == 0;
+			if (!server->terminal_mode && !server->right_terminal && strcmp(optarg, "none") != 0) {
+				fprintf(stderr, "--terminals expects left, right, both, or none\n");
+				return false;
+			}
+			break;
+		case '2':
+			server->dual.app_id = optarg;
+			break;
+		case 'O':
+			dual_outputs = optarg;
+			break;
 		case 'd':
 			server->xdg_decoration = true;
 			break;
@@ -297,10 +340,14 @@ parse_args(struct cg_server *server, int argc, char *argv[])
 				server->output_mode = CAGE_MULTI_OUTPUT_MODE_LAST;
 			} else if (strcmp(optarg, "extend") == 0) {
 				server->output_mode = CAGE_MULTI_OUTPUT_MODE_EXTEND;
+				server->span_outputs = true;
 			}
 			break;
 		case 's':
 			server->allow_vt_switch = true;
+			break;
+		case 'R':
+			server->terminal_mode = false;
 			break;
 		case 'v':
 			fprintf(stdout, "Cage version " CAGE_VERSION "\n");
@@ -314,36 +361,112 @@ parse_args(struct cg_server *server, int argc, char *argv[])
 		}
 	}
 
-	return true;
+	if (server->dual.explicit_routes) {
+		if (server->dual.app_id || server->right_terminal ||
+		    server->output_mode == CAGE_MULTI_OUTPUT_MODE_LAST) {
+			fprintf(stderr, "--route-apps cannot be combined with -2, -m last, or a right terminal override\n");
+			return false;
+		}
+		server->dual.enabled = true;
+		server->terminal_mode = false;
+		server->safe_launch = true;
+		server->allow_vt_switch = true;
+		return dual_configure(&server->dual, dual_outputs) &&
+		       dual_parse_routes(server, argc - optind, argv + optind);
+	}
+
+	for (int i = optind; i < argc; i++) {
+		if (strcmp(argv[i], "--next") == 0) {
+			if (i == optind || i + 1 == argc) {
+				fprintf(stderr, "--next requires a command on both sides\n");
+				return false;
+			}
+			*split = i;
+			break;
+		}
+	}
+	server->dual.enabled = *split != 0;
+	if (server->right_terminal && !server->dual.enabled) {
+		fprintf(stderr, "A right terminal requires --next\n");
+		return false;
+	}
+	if (server->dual.enabled) {
+		if ((server->dual.app_id && !*server->dual.app_id) ||
+		    server->output_mode == CAGE_MULTI_OUTPUT_MODE_LAST) {
+			fprintf(stderr, "Dual mode cannot use -m last or an empty app ID\n");
+			return false;
+		}
+	} else if (dual_outputs || server->dual.app_id) {
+		fprintf(stderr, "-O and -2 require two commands separated by --next\n");
+		return false;
+	}
+	if (server->terminal_mode || server->dual.enabled || server->safe_launch) {
+		server->allow_vt_switch = true;
+	}
+	return dual_configure(&server->dual, dual_outputs);
 }
 
 int
 main(int argc, char *argv[])
 {
+	if (argc == 1 && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+		char cage_path[PATH_MAX], launcher[PATH_MAX];
+		ssize_t len = readlink("/proc/self/exe", cage_path, sizeof(cage_path) - 1);
+		if (len > 0) {
+			cage_path[len] = '\0';
+			int prefix = strrchr(cage_path, '/') - cage_path + 1;
+			if (snprintf(launcher, sizeof(launcher), "%.*scage-launcher", prefix, cage_path) < PATH_MAX) {
+				execl(launcher, launcher, cage_path, (char *)NULL);
+			}
+			execlp("cage-launcher", "cage-launcher", cage_path, (char *)NULL);
+		}
+		fprintf(stderr, "Cage launcher not found; install cage-launcher or run cage -- COMMAND\n");
+		return 1;
+	}
+	if (argc == 2 && (strcmp(argv[1], "--setup-outputs") == 0 || strcmp(argv[1], "--list-outputs") == 0)) {
+		return dual_setup_outputs(strcmp(argv[1], "--list-outputs") == 0) ? 0 : 1;
+	}
 	struct cg_server server = {.log_level = WLR_INFO};
 	struct wl_event_source *sigchld_source = NULL;
 	pid_t pid = 0;
-	int ret = 0, app_ret = 0;
+	int ret = 0, app_ret = 0, split = 0;
 
 #ifdef DEBUG
 	server.log_level = WLR_DEBUG;
 #endif
 
-	if (!parse_args(&server, argc, argv)) {
+	if (!parse_args(&server, argc, argv, &split)) {
+		dual_finish(&server.dual);
 		return 1;
 	}
 
 	wlr_log_init(server.log_level, NULL);
 
+	char **right = NULL;
+	if (split) {
+		argv[split] = NULL;
+		right = argv + split + 1;
+	}
+
+	if ((server.terminal_mode || server.right_terminal) && !terminal_resolve(&server.terminal)) {
+		terminal_finish(&server.terminal);
+		dual_finish(&server.dual);
+		return 1;
+	}
+
 	/* Wayland requires XDG_RUNTIME_DIR to be set. */
 	if (!getenv("XDG_RUNTIME_DIR")) {
 		wlr_log(WLR_ERROR, "XDG_RUNTIME_DIR is not set in the environment");
+		terminal_finish(&server.terminal);
+		dual_finish(&server.dual);
 		return 1;
 	}
 
 	server.wl_display = wl_display_create();
 	if (!server.wl_display) {
 		wlr_log(WLR_ERROR, "Cannot allocate a Wayland display");
+		terminal_finish(&server.terminal);
+		dual_finish(&server.dual);
 		return 1;
 	}
 
@@ -481,6 +604,12 @@ main(int argc, char *argv[])
 	server.seat = seat_create(&server, server.backend);
 	if (!server.seat) {
 		wlr_log(WLR_ERROR, "Unable to create the seat");
+		ret = 1;
+		goto end;
+	}
+
+	if (!text_input_init(&server)) {
+		wlr_log(WLR_ERROR, "Unable to initialize input method protocols");
 		ret = 1;
 		goto end;
 	}
@@ -689,7 +818,11 @@ main(int argc, char *argv[])
 	}
 #endif
 
-	if (optind < argc && !spawn_primary_client(&server, argv + optind, &pid, &sigchld_source)) {
+	if (server.dual.enabled && !dual_start(&server, argv + optind, right)) {
+		ret = 1;
+		goto stop;
+	}
+	if (!server.dual.enabled && optind < argc && !spawn_primary_client(&server, argv + optind, &pid, &sigchld_source)) {
 		ret = 1;
 		goto end;
 	}
@@ -697,6 +830,7 @@ main(int argc, char *argv[])
 	seat_center_cursor(server.seat);
 	wl_display_run(server.wl_display);
 
+stop:
 #if CAGE_HAS_XWAYLAND
 	if (xwayland) {
 		wl_list_remove(&server.new_xwayland_surface.link);
@@ -723,8 +857,17 @@ main(int argc, char *argv[])
 	wl_list_remove(&server.output_layout_change.link);
 
 end:
-	if (pid != 0)
+	if (server.dual.enabled && !ret) {
+		ret = server.dual.status;
+	}
+	dual_finish(&server.dual);
+	if (pid != 0) {
+		/* Emergency exit must not wait for a hung terminal. */
+		if (server.force_exit) {
+			kill(pid, SIGKILL);
+		}
 		app_ret = cleanup_primary_client(pid);
+	}
 	if (!ret && server.return_app_code)
 		ret = app_ret;
 
@@ -733,6 +876,7 @@ end:
 	if (sigchld_source) {
 		wl_event_source_remove(sigchld_source);
 	}
+	text_input_finish(&server);
 	seat_destroy(server.seat);
 	/* This function is not null-safe, but we only ever get here
 	   with a proper wl_display. */
@@ -743,5 +887,6 @@ end:
 	}
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
+	terminal_finish(&server.terminal);
 	return ret;
 }

@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_output.h>
@@ -84,17 +85,79 @@ view_center(struct cg_view *view, struct wlr_box *layout_box)
 
 	view->lx = (layout_box->width - width) / 2;
 	view->ly = (layout_box->height - height) / 2;
+	if (view_output(view)) {
+		view->lx += layout_box->x;
+		view->ly += layout_box->y;
+	}
 
 	if (view->scene_tree) {
 		wlr_scene_node_set_position(&view->scene_tree->node, view->lx, view->ly);
 	}
 }
 
+bool
+view_on_right(struct cg_view *view)
+{
+	const struct cg_dual *dual = &view->server->dual;
+	if (dual->app_id) {
+		const char *id = view->impl->get_app_id(view);
+		return id && strcmp(id, dual->app_id) == 0;
+	}
+	if (dual->count < 2) {
+		return false;
+	}
+	pid_t pid = view->impl->get_pid(view);
+	return pid > 0 && getpgid(pid) == dual->routes[1].group;
+}
+
+size_t
+view_route_index(struct cg_view *view)
+{
+	const struct cg_dual *dual = &view->server->dual;
+	pid_t pid = view->impl->get_pid(view);
+	pid_t group = pid > 0 ? getpgid(pid) : -1;
+	for (size_t i = 0; i < dual->count; i++) {
+		if (dual->routes[i].group > 0 && dual->routes[i].group == group) {
+			return i;
+		}
+	}
+	return 0;
+}
+
+struct wlr_output *
+view_output(struct cg_view *view)
+{
+	if (view->server->dual.explicit_routes) {
+		return output_by_name(view->server, view->server->dual.routes[view_route_index(view)].output);
+	}
+	if (view->server->dual.enabled) {
+		return output_dual_target(view->server, view_on_right(view));
+	}
+	if (!view->server->span_outputs && (view->server->terminal_mode || view->server->safe_launch ||
+	    view->server->dual.primary)) {
+		return output_primary_target(view->server);
+	}
+	return NULL;
+}
+
+void
+view_layout_box(struct cg_view *view, struct wlr_box *box)
+{
+	wlr_output_layout_get_box(view->server->output_layout, view_output(view), box);
+}
+
 void
 view_position(struct cg_view *view)
 {
+	if (view->server->dual.explicit_routes && view->scene_tree) {
+		bool visible = view_output(view) != NULL;
+		wlr_scene_node_set_enabled(&view->scene_tree->node, visible);
+		if (!visible) {
+			return;
+		}
+	}
 	struct wlr_box layout_box;
-	wlr_output_layout_get_box(view->server->output_layout, NULL, &layout_box);
+	view_layout_box(view, &layout_box);
 
 	if (view_is_primary(view) || view_extends_output_layout(view, &layout_box)) {
 		view_maximize(view, &layout_box);
@@ -115,6 +178,9 @@ view_position_all(struct cg_server *server)
 void
 view_unmap(struct cg_view *view)
 {
+	struct cg_server *server = view->server;
+	bool recover_focus = server->dual.enabled &&
+		(!seat_get_focus(server->seat) || seat_get_focus(server->seat) == view);
 	wl_list_remove(&view->link);
 
 	wl_list_remove(&view->request_activate.link);
@@ -126,6 +192,14 @@ view_unmap(struct cg_view *view)
 
 	view->wlr_surface->data = NULL;
 	view->wlr_surface = NULL;
+	if (recover_focus) {
+		if (wl_list_empty(&server->views)) {
+			wlr_seat_keyboard_notify_clear_focus(server->seat->seat);
+		} else {
+			struct cg_view *next = wl_container_of(server->views.next, next, link);
+			seat_set_focus(server->seat, next);
+		}
+	}
 }
 
 void
@@ -164,6 +238,14 @@ view_map(struct cg_view *view, struct wlr_surface *surface)
 		view_position(view);
 	}
 
+	if (view->server->dual.enabled) {
+		struct wlr_output *output = view_output(view);
+		const char *id = view->impl->get_app_id(view);
+		wlr_log(WLR_DEBUG, "Dual view %s => %s at %d,%d", id ? id : "(unnamed)",
+			output ? output->name : "(no output)", view->lx, view->ly);
+	} else if (view_output(view)) {
+		wlr_log(WLR_DEBUG, "Primary view => %s at %d,%d", view_output(view)->name, view->lx, view->ly);
+	}
 	wl_list_insert(&view->server->views, &view->link);
 
 	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(view->server->foreign_toplevel_manager);
@@ -192,6 +274,10 @@ view_destroy(struct cg_view *view)
 	}
 
 	view->impl->destroy(view);
+
+	if (server->dual.enabled) {
+		return;
+	}
 
 	/* If there is a previous view in the list, focus that. */
 	bool empty = wl_list_empty(&server->views);

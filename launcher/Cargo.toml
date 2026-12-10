@@ -1,0 +1,13 @@
+[package]
+name = "cage-launcher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crossterm = "0.29"
+gio = "0.22"
+gio-unix = "0.22"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

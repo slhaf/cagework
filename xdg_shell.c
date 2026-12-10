@@ -97,8 +97,10 @@ popup_unconstrain(struct wlr_xdg_popup *popup)
 	struct wlr_box *popup_box = &popup->current.geometry;
 
 	struct wlr_output_layout *output_layout = server->output_layout;
-	struct wlr_output *wlr_output =
-		wlr_output_layout_output_at(output_layout, view->lx + popup_box->x, view->ly + popup_box->y);
+	struct wlr_output *wlr_output = view_output(view);
+	if (!wlr_output) {
+		wlr_output = wlr_output_layout_output_at(output_layout, view->lx + popup_box->x, view->ly + popup_box->y);
+	}
 	struct wlr_box output_box;
 	wlr_output_layout_get_box(output_layout, wlr_output, &output_box);
 
@@ -133,6 +135,26 @@ get_geometry(struct cg_view *view, int *width_out, int *height_out)
 
 	*width_out = xdg_surface->geometry.width;
 	*height_out = xdg_surface->geometry.height;
+}
+
+static const char *
+get_app_id(struct cg_view *view)
+{
+	struct wlr_xdg_toplevel *toplevel = xdg_shell_view_from_view(view)->xdg_toplevel;
+	while (toplevel->parent) {
+		toplevel = toplevel->parent;
+	}
+	return toplevel->app_id;
+}
+
+static pid_t
+get_pid(struct cg_view *view)
+{
+	struct wlr_xdg_toplevel *toplevel = xdg_shell_view_from_view(view)->xdg_toplevel;
+	struct wl_client *client = wl_resource_get_client(toplevel->base->surface->resource);
+	pid_t pid;
+	wl_client_get_credentials(client, &pid, NULL, NULL);
+	return pid;
 }
 
 static bool
@@ -199,7 +221,7 @@ set_fullscreen(struct cg_xdg_shell_view *xdg_shell_view, bool fullscreen)
 	 * display in fullscreen mode, so we set it here.
 	 */
 	struct wlr_box layout_box;
-	wlr_output_layout_get_box(xdg_shell_view->view.server->output_layout, NULL, &layout_box);
+	view_layout_box(&xdg_shell_view->view, &layout_box);
 	wlr_xdg_toplevel_set_size(xdg_shell_view->xdg_toplevel, layout_box.width, layout_box.height);
 	wlr_xdg_toplevel_set_fullscreen(xdg_shell_view->xdg_toplevel, fullscreen);
 }
@@ -291,6 +313,8 @@ handle_xdg_toplevel_destroy(struct wl_listener *listener, void *data)
 
 static const struct cg_view_impl xdg_shell_view_impl = {
 	.get_title = get_title,
+	.get_app_id = get_app_id,
+	.get_pid = get_pid,
 	.get_geometry = get_geometry,
 	.is_primary = is_primary,
 	.is_transient_for = is_transient_for,
