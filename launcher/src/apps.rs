@@ -7,6 +7,8 @@ pub struct App {
     pub argv: Vec<String>,
     pub terminal: bool,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub desktop_id: Option<String>,
 }
 
 pub fn discover() -> Vec<App> {
@@ -52,6 +54,7 @@ pub fn discover() -> Vec<App> {
                 return None;
             }
             Some(App {
+                desktop_id: desktop.id().map(|id| id.to_string()),
                 name,
                 argv,
                 terminal: desktop.boolean("Terminal"),
@@ -67,6 +70,28 @@ pub fn discover() -> Vec<App> {
 }
 
 impl App {
+    fn executable_key(&self) -> String {
+        let exe = self
+            .argv
+            .first()
+            .map_or("", |word| word.rsplit('/').next().unwrap_or(word));
+        format!("exe:{}", exe.replace('\n', "_"))
+    }
+
+    pub fn selection_key(&self) -> String {
+        self.desktop_id
+            .as_ref()
+            .map(|id| format!("desktop:{}", id.replace('\n', "_")))
+            .unwrap_or_else(|| self.executable_key())
+    }
+
+    pub fn matches_key(&self, key: &str) -> bool {
+        if key.starts_with("exe:") {
+            self.executable_key() == key
+        } else {
+            self.selection_key() == key
+        }
+    }
     pub fn custom(input: &str, terminal: bool) -> Option<Self> {
         let argv = glib::shell_parse_argv(input)
             .ok()?
@@ -77,6 +102,7 @@ impl App {
             return None;
         }
         Some(Self {
+            desktop_id: None,
             name: input.into(),
             argv,
             terminal,
@@ -85,13 +111,20 @@ impl App {
     }
 
     pub fn append_args(&self, command: &mut std::process::Command, wallet: crate::Wallet) {
+        command.args(self.launch_argv(wallet));
+    }
+
+    pub fn launch_argv(&self, wallet: crate::Wallet) -> Vec<&str> {
+        let mut args = Vec::new();
         if let Some(cwd) = &self.cwd {
-            command.args(["env", "--chdir", cwd, "--"]);
+            args.extend(["env", "--chdir", cwd.as_str(), "--"]);
         }
         if let Some(option) = wallet.chrome_arg(&self.argv) {
-            command.arg(&self.argv[0]).arg(option).args(&self.argv[1..]);
+            args.extend([self.argv[0].as_str(), option]);
+            args.extend(self.argv[1..].iter().map(String::as_str));
         } else {
-            command.args(&self.argv);
+            args.extend(self.argv.iter().map(String::as_str));
         }
+        args
     }
 }

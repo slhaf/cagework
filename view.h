@@ -29,6 +29,9 @@ struct cg_view {
 
 	/* The view has a position in layout coordinates. */
 	int lx, ly;
+	size_t route_index;
+	bool route_known;
+	bool picker_view;
 
 	enum cg_view_type type;
 	const struct cg_view_impl *impl;

@@ -113,11 +113,16 @@ view_on_right(struct cg_view *view)
 size_t
 view_route_index(struct cg_view *view)
 {
+	if (view->route_known) {
+		return view->route_index;
+	}
 	const struct cg_dual *dual = &view->server->dual;
 	pid_t pid = view->impl->get_pid(view);
 	pid_t group = pid > 0 ? getpgid(pid) : -1;
 	for (size_t i = 0; i < dual->count; i++) {
 		if (dual->routes[i].group > 0 && dual->routes[i].group == group) {
+			view->route_known = true;
+			view->route_index = i;
 			return i;
 		}
 	}
@@ -179,8 +184,13 @@ void
 view_unmap(struct cg_view *view)
 {
 	struct cg_server *server = view->server;
+	struct wlr_output *old_output = view_output(view);
+	struct cg_view *focused = seat_get_focus(server->seat);
+	if (view->picker_view && focused == view) {
+		server->dual.routes[view->route_index].want_focus = true;
+	}
 	bool recover_focus = server->dual.enabled &&
-		(!seat_get_focus(server->seat) || seat_get_focus(server->seat) == view);
+		(!focused || focused == view);
 	wl_list_remove(&view->link);
 
 	wl_list_remove(&view->request_activate.link);
@@ -192,13 +202,21 @@ view_unmap(struct cg_view *view)
 
 	view->wlr_surface->data = NULL;
 	view->wlr_surface = NULL;
+	dual_view_unmapped(&server->dual, old_output);
 	if (recover_focus) {
-		if (wl_list_empty(&server->views)) {
+		if (server->seat->seat->capabilities & WL_SEAT_CAPABILITY_POINTER) {
 			wlr_seat_keyboard_notify_clear_focus(server->seat->seat);
-		} else {
-			struct cg_view *next = wl_container_of(server->views.next, next, link);
-			seat_set_focus(server->seat, next);
+			seat_focus_cursor_output(server->seat);
+			return;
 		}
+		struct cg_view *next;
+		wl_list_for_each (next, &server->views, link) {
+			if (!next->picker_view && next->scene_tree->node.enabled) {
+				seat_set_focus(server->seat, next);
+				return;
+			}
+		}
+		wlr_seat_keyboard_notify_clear_focus(server->seat->seat);
 	}
 }
 
@@ -247,6 +265,7 @@ view_map(struct cg_view *view, struct wlr_surface *surface)
 		wlr_log(WLR_DEBUG, "Primary view => %s at %d,%d", view_output(view)->name, view->lx, view->ly);
 	}
 	wl_list_insert(&view->server->views, &view->link);
+	dual_view_mapped(&view->server->dual, view_output(view));
 
 	view->foreign_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(view->server->foreign_toplevel_manager);
 	if (!view->foreign_toplevel_handle)
@@ -257,6 +276,27 @@ view_map(struct cg_view *view, struct wlr_surface *surface)
 	view->request_close.notify = handle_surface_request_close;
 	wl_signal_add(&view->foreign_toplevel_handle->events.request_close, &view->request_close);
 
+	struct cg_dual *dual = &view->server->dual;
+	if (dual->picker_path) {
+		size_t index = view_route_index(view);
+		struct cg_route *route = &dual->routes[index];
+		if (view->route_known && route->replacement) {
+			route->replacement = false;
+			if (!route->want_focus && seat_get_focus(view->server->seat)) {
+				wlr_log(WLR_DEBUG, "Replacement on %s kept existing keyboard focus", route->output);
+				return;
+			}
+			route->want_focus = false;
+		}
+	}
+	if (dual->enabled && (view->server->seat->seat->capabilities & WL_SEAT_CAPABILITY_POINTER)) {
+		struct cg_seat *seat = view->server->seat;
+		if (view_output(view) != wlr_output_layout_output_at(view->server->output_layout,
+			seat->cursor->x, seat->cursor->y)) {
+			seat_focus_cursor_output(seat);
+			return;
+		}
+	}
 	seat_set_focus(view->server->seat, view);
 	return;
 

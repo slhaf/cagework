@@ -289,6 +289,7 @@ handle_output_layout_change(struct wl_listener *listener, void *data)
 	struct cg_server *server = wl_container_of(listener, server, output_layout_change);
 
 	view_position_all(server);
+	dual_reposition_pickers(&server->dual);
 	update_output_manager_config(server);
 }
 

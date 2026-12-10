@@ -10,10 +10,12 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +59,7 @@
 #endif
 
 #include "idle_inhibit_v1.h"
+#include "launcher.h"
 #include "output.h"
 #include "seat.h"
 #include "server.h"
@@ -65,6 +68,8 @@
 #if CAGE_HAS_XWAYLAND
 #include "xwayland.h"
 #endif
+
+extern char **environ;
 
 void
 server_terminate(struct cg_server *server)
@@ -304,10 +309,18 @@ parse_args(struct cg_server *server, int argc, char *argv[], int *split)
 	static const struct option options[] = {
 		{"terminals", required_argument, NULL, 256},
 		{"route-apps", no_argument, NULL, 257},
+		{"refill", required_argument, NULL, 258},
+		{"app-keys", required_argument, NULL, 259},
 		{0},
 	};
 	while ((c = getopt_long(argc, argv, "2:O:dDhm:sRvx", options, NULL)) != -1) {
 		switch (c) {
+		case 258:
+			server->dual.picker_path = optarg;
+			break;
+		case 259:
+			server->dual.app_keys = optarg;
+			break;
 		case 257:
 			server->dual.explicit_routes = true;
 			break;
@@ -386,6 +399,10 @@ parse_args(struct cg_server *server, int argc, char *argv[], int *split)
 		}
 	}
 	server->dual.enabled = *split != 0;
+	if (server->dual.picker_path && !server->dual.enabled) {
+		fprintf(stderr, "--refill requires routed applications or --next\n");
+		return false;
+	}
 	if (server->right_terminal && !server->dual.enabled) {
 		fprintf(stderr, "A right terminal requires --next\n");
 		return false;
@@ -406,23 +423,9 @@ parse_args(struct cg_server *server, int argc, char *argv[], int *split)
 	return dual_configure(&server->dual, dual_outputs);
 }
 
-int
-main(int argc, char *argv[])
+static int
+run_cage(int argc, char *argv[])
 {
-	if (argc == 1 && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
-		char cage_path[PATH_MAX], launcher[PATH_MAX];
-		ssize_t len = readlink("/proc/self/exe", cage_path, sizeof(cage_path) - 1);
-		if (len > 0) {
-			cage_path[len] = '\0';
-			int prefix = strrchr(cage_path, '/') - cage_path + 1;
-			if (snprintf(launcher, sizeof(launcher), "%.*scage-launcher", prefix, cage_path) < PATH_MAX) {
-				execl(launcher, launcher, cage_path, (char *)NULL);
-			}
-			execlp("cage-launcher", "cage-launcher", cage_path, (char *)NULL);
-		}
-		fprintf(stderr, "Cage launcher not found; install cage-launcher or run cage -- COMMAND\n");
-		return 1;
-	}
 	if (argc == 2 && (strcmp(argv[1], "--setup-outputs") == 0 || strcmp(argv[1], "--list-outputs") == 0)) {
 		return dual_setup_outputs(strcmp(argv[1], "--list-outputs") == 0) ? 0 : 1;
 	}
@@ -889,4 +892,89 @@ end:
 	wlr_renderer_destroy(server.renderer);
 	terminal_finish(&server.terminal);
 	return ret;
+}
+
+static int
+run_launcher_loop(void)
+{
+	char cage_path[PATH_MAX];
+	ssize_t length = readlink("/proc/self/exe", cage_path, sizeof(cage_path) - 1);
+	if (length < 0 || (size_t)length >= sizeof(cage_path) - 1) {
+		perror("Cannot resolve Cage executable path");
+		return 1;
+	}
+	cage_path[length] = '\0';
+	const char *picker_path = "internal";
+
+	for (;;) {
+		struct cage_launch_plan *plan = NULL;
+		char *error = NULL;
+		int result = cage_launcher_run(cage_path, picker_path, &plan, &error);
+		if (result == 1) {
+			return 0;
+		}
+		if (result != 0 || !plan) {
+			fprintf(stderr, "Cage launcher: %s\n", error ? error : "unknown error");
+			cage_launcher_error_destroy(error);
+			return 1;
+		}
+
+		size_t argc = cage_launcher_plan_argc(plan);
+		char **child_argv = calloc(argc + 2, sizeof(*child_argv));
+		char **wrapper_argv = calloc(argc + 3, sizeof(*wrapper_argv));
+		if (!child_argv || !wrapper_argv) {
+			fprintf(stderr, "Cannot allocate Cage launch arguments\n");
+			free(child_argv);
+			free(wrapper_argv);
+			cage_launcher_plan_destroy(plan);
+			return 1;
+		}
+		child_argv[0] = cage_path;
+		wrapper_argv[0] = "kmscon-launch-gui";
+		wrapper_argv[1] = cage_path;
+		for (size_t i = 0; i < argc; i++) {
+			child_argv[i + 1] = (char *)cage_launcher_plan_arg(plan, i);
+			wrapper_argv[i + 2] = child_argv[i + 1];
+		}
+		bool use_kmscon = cage_launcher_plan_uses_kmscon(plan);
+		pid_t pid = 0;
+		int status = 127 << 8;
+		int spawn_error = use_kmscon
+			? posix_spawnp(&pid, wrapper_argv[0], NULL, NULL, wrapper_argv, environ)
+			: posix_spawn(&pid, cage_path, NULL, NULL, child_argv, environ);
+		if (spawn_error != 0) {
+			errno = spawn_error;
+			perror("Cannot start Cage session");
+		} else {
+			while (waitpid(pid, &status, 0) < 0) {
+				if (errno != EINTR) {
+					perror("Cannot wait for Cage session");
+					status = 127 << 8;
+					break;
+				}
+			}
+		}
+		bool success = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+		if (cage_launcher_plan_complete(plan, success) != 0) {
+			fprintf(stderr, "Unable to save the recent Cage launch\n");
+		}
+		cage_launcher_plan_destroy(plan);
+		free(child_argv);
+		free(wrapper_argv);
+		if (!success) {
+			fprintf(stderr, "Cage session did not complete successfully; press Enter to return to the launcher.\n");
+			int ch;
+			while ((ch = getchar()) != '\n' && ch != EOF) {
+			}
+		}
+	}
+}
+
+int
+main(int argc, char *argv[])
+{
+	if (argc == 1 && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+		return run_launcher_loop();
+	}
+	return run_cage(argc, argv);
 }

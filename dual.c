@@ -4,6 +4,7 @@
 #include "dual.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
 #include <limits.h>
 #include <signal.h>
@@ -14,8 +15,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wlr/util/log.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_scene.h>
+#include <drm_fourcc.h>
+#include "launcher.h"
 
 #include "output.h"
+#include "seat.h"
 #include "server.h"
 
 static bool
@@ -284,6 +291,296 @@ dual_parse_routes(struct cg_server *server, int argc, char *argv[])
 	return true;
 }
 
+static bool
+spawn_route(struct cg_dual *dual, struct cg_route *route, bool attach)
+{
+    struct cg_server *server = dual->server;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if ((dual->explicit_routes || route != dual->routes) && setpgid(0, 0) < 0) _exit(1);
+        sigset_t set;
+        sigemptyset(&set);
+        sigprocmask(SIG_SETMASK, &set, NULL);
+        if (attach) terminal_start_input_method();
+        if (route->terminal) {
+            terminal_exec(&server->terminal, route->argv);
+        } else {
+            execvp(route->argv[0], route->argv);
+            wlr_log_errno(WLR_ERROR, "Failed to start %s", route->argv[0]);
+        }
+        _exit(1);
+    }
+    if (pid < 0) return false;
+    route->pid = pid;
+    route->group = pid;
+    route->had_window = false;
+    route->stopping = false;
+    if (route->empty_timer) wl_event_source_timer_update(route->empty_timer, 0);
+    return true;
+}
+
+struct menu_pixels {
+    struct wlr_buffer base;
+    uint32_t pixels[];
+};
+static void pixels_destroy(struct wlr_buffer *base) {
+    struct menu_pixels *p = wl_container_of(base, p, base);
+    free(p);
+}
+static bool pixels_access(struct wlr_buffer *base, uint32_t flags, void **data, uint32_t *format, size_t *stride) {
+    if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE) return false;
+    struct menu_pixels *p = wl_container_of(base, p, base);
+    *data = p->pixels;
+    *format = DRM_FORMAT_ARGB8888;
+    *stride = (size_t)base->width * 4;
+    return true;
+}
+static void pixels_end(struct wlr_buffer *base) { (void)base; }
+static const struct wlr_buffer_impl pixel_impl = {
+    .destroy = pixels_destroy, .begin_data_ptr_access = pixels_access, .end_data_ptr_access = pixels_end,
+};
+
+static void close_picker(struct cg_dual *dual, struct cg_route *route) {
+    if (dual->menu_focus == route) dual->menu_focus = NULL;
+    if (route->menu_node) wlr_scene_node_destroy(&route->menu_node->node);
+    if (route->menu) cage_picker_destroy(route->menu);
+    route->menu_node = NULL;
+    route->menu = NULL;
+    route->picker = false;
+}
+
+static bool redraw_picker(struct cg_dual *dual, struct cg_route *route) {
+    struct wlr_output *output = output_by_name(dual->server, route->output);
+    if (!output) {
+        if (route->menu_node) wlr_scene_node_set_enabled(&route->menu_node->node, false);
+        return false;
+    }
+    struct wlr_box box;
+    wlr_output_layout_get_box(dual->server->output_layout, output, &box);
+    int w = box.width < 760 ? box.width : 760;
+    int h = box.height < 550 ? box.height : 550;
+    if (w < 100 || h < 110) return false;
+    struct menu_pixels *pixels = calloc(1, sizeof(*pixels) + (size_t)w * h * 4);
+    if (!pixels) return false;
+    if (!cage_picker_render(route->menu, (uint8_t *)pixels->pixels, w, h, w * 4)) { free(pixels); return false; }
+    wlr_buffer_init(&pixels->base, &pixel_impl, w, h);
+    if (route->menu_node) {
+        wlr_scene_buffer_set_buffer(route->menu_node, &pixels->base);
+    } else {
+        route->menu_node = wlr_scene_buffer_create(&dual->server->scene->tree, &pixels->base);
+    }
+    wlr_buffer_drop(&pixels->base);
+    if (!route->menu_node) return false;
+    wlr_scene_node_set_position(&route->menu_node->node, box.x + (box.width-w)/2, box.y + (box.height-h)/2);
+    wlr_scene_node_set_enabled(&route->menu_node->node, true);
+    wlr_scene_node_raise_to_top(&route->menu_node->node);
+    return true;
+}
+
+void dual_reposition_pickers(struct cg_dual *dual) {
+    for (size_t i=0; i<dual->count; i++)
+        if (dual->routes[i].menu) redraw_picker(dual, &dual->routes[i]);
+}
+
+static bool open_picker(struct cg_dual *dual, struct cg_route *route) {
+    if (route->menu || route->pid > 0) return false;
+    size_t len=1;
+    for (size_t i=0;i<dual->count;i++) {
+        struct cg_route *r=&dual->routes[i];
+        if(r->pid>0 && r->app_key) len+=strlen(r->app_key)+1;
+    }
+    char *hidden=calloc(len,1);
+    if(!hidden) return false;
+    for (size_t i=0;i<dual->count;i++) {
+        struct cg_route *r=&dual->routes[i];
+        if(r->pid>0 && r->app_key) { strcat(hidden,r->app_key);strcat(hidden,"\n"); }
+    }
+    char *error=NULL;
+    route->menu=cage_picker_create(route->output,hidden,&error);
+    free(hidden);
+    if (!route->menu || !redraw_picker(dual,route)) {
+        wlr_log(WLR_ERROR,"Cannot open internal picker: %s",error?error:"render failure");
+        cage_launcher_error_destroy(error);close_picker(dual,route);return false;
+    }
+    route->picker=true;
+    wlr_log(WLR_DEBUG,"Internal picker on %s",route->output);
+    if (dual->server->seat->seat->capabilities & WL_SEAT_CAPABILITY_POINTER) {
+        seat_focus_cursor_output(dual->server->seat);
+    } else if (!seat_get_focus(dual->server->seat)) {
+        dual->menu_focus=route;
+    }
+    return true;
+}
+
+static void free_route_args(struct cg_route *route) {
+    if (route->owned_argv) {
+        for (size_t i=0;route->owned_argv[i];i++) free(route->owned_argv[i]);
+        free(route->owned_argv);
+        route->owned_argv=NULL;
+    }
+}
+
+static struct cg_route *
+route_at_output(struct cg_dual *dual, struct wlr_output *output)
+{
+	if (!dual->enabled || !output) {
+		return NULL;
+	}
+	for (size_t i = 0; i < dual->count; i++) {
+		struct cg_route *route = &dual->routes[i];
+		if (dual->explicit_routes ? (route->output && strcmp(route->output, output->name) == 0)
+		                         : output_dual_target(dual->server, i != 0) == output) {
+			return route;
+		}
+	}
+	return NULL;
+}
+
+static bool
+route_has_window(struct cg_dual *dual, struct cg_route *route)
+{
+	struct wlr_output *output = output_by_name(dual->server, route->output);
+	if (!output) return false;
+	struct cg_view *view;
+	wl_list_for_each (view, &dual->server->views, link) {
+		if (view_output(view) == output && view->wlr_surface) return true;
+	}
+	return false;
+}
+
+/* Some GUI applications keep their process alive after the last window is
+ * closed. A route is a visible application slot, not a background service.
+ * Wait briefly for transient window changes before stopping our own child. */
+static int
+route_empty_timeout(void *data)
+{
+	struct cg_route *route = data;
+	struct cg_dual *dual = route->owner;
+	if (route->pid <= 0 || !route->had_window || route_has_window(dual, route)) return 0;
+	pid_t target = route->pid;
+	if (route->group > 0 && getpgid(route->pid) == route->group && route->group == route->pid) {
+		target = -route->group;
+	}
+	wlr_log(WLR_DEBUG, "Last window on %s closed; stopping remaining application process", route->output);
+	if (kill(target, SIGTERM) == 0) route->stopping = true;
+	return 0;
+}
+
+void
+dual_view_mapped(struct cg_dual *dual, struct wlr_output *output)
+{
+	if (!dual->picker_path) return;
+	struct cg_route *route = route_at_output(dual, output);
+	if (!route) return;
+	route->had_window = true;
+	if (route->empty_timer) wl_event_source_timer_update(route->empty_timer, 0);
+}
+
+void
+dual_view_unmapped(struct cg_dual *dual, struct wlr_output *output)
+{
+	if (!dual->picker_path || dual->server->force_exit) return;
+	struct cg_route *route = route_at_output(dual, output);
+	if (!route || route->pid <= 0 || !route->had_window || route_has_window(dual, route)) return;
+	if (!route->empty_timer) {
+		struct wl_event_loop *loop = wl_display_get_event_loop(dual->server->wl_display);
+		route->empty_timer = wl_event_loop_add_timer(loop, route_empty_timeout, route);
+	}
+	if (route->empty_timer) wl_event_source_timer_update(route->empty_timer, 500);
+}
+
+bool
+dual_reopen_output(struct cg_dual *dual, struct wlr_output *output)
+{
+	struct cg_route *route = route_at_output(dual, output);
+	if (!route || !dual->picker_path || route->menu) {
+		return false;
+	}
+	if (route->pid > 0) {
+		if (route->had_window && !route_has_window(dual, route)) dual_view_unmapped(dual, output);
+		return false;
+	}
+	route->want_focus = true;
+	route->needs_picker = false;
+	wlr_log(WLR_DEBUG, "Reopening application picker on %s", output->name);
+	return open_picker(dual, route);
+}
+
+bool
+dual_stop_output(struct cg_dual *dual, struct wlr_output *output)
+{
+	struct cg_route *route = route_at_output(dual, output);
+	if (!route) return false;
+	if (route->menu) { close_picker(dual, route); return true; }
+	if (route->pid <= 0) return false;
+	wlr_log(WLR_DEBUG, "Closing application on %s", output->name);
+	/* Close visible client windows normally, allowing save/quit dialogs. */
+	bool closed = false;
+	struct cg_view *view;
+	wl_list_for_each (view, &dual->server->views, link) {
+		if (view_output(view) == output && view_is_primary(view)) {
+			view->impl->close(view);
+			closed = true;
+		}
+	}
+	if (closed) {
+		route->stopping = true;
+		return true;
+	}
+	/* A command without a mapped window can still be stopped. */
+	pid_t target = dual->explicit_routes || route != dual->routes ? -route->group : route->pid;
+	if (target == 0 || kill(target, SIGTERM) < 0) {
+		return false;
+	}
+	route->stopping = true;
+	return true;
+}
+
+bool dual_focus_picker(struct cg_dual *dual, struct wlr_output *output) {
+    struct cg_route *route=route_at_output(dual,output);
+    dual->menu_focus=route && route->menu ? route : NULL;
+    return dual->menu_focus != NULL;
+}
+
+bool dual_picker_key(struct cg_dual *dual, uint32_t key, uint32_t text, bool ctrl) {
+    struct cg_route *route=dual->menu_focus;
+    if(!route || !route->menu) return false;
+    int action=cage_picker_key(route->menu,key,text,ctrl);
+    if(action==1) redraw_picker(dual,route);
+    else if(action==3) close_picker(dual,route);
+    else if(action==2) {
+        struct cage_choice *choice=cage_picker_choice(route->menu);
+        if(!choice) return true;
+        const char *key=cage_choice_key(choice);
+        for(size_t i=0;i<dual->count;i++) {
+            struct cg_route *r=&dual->routes[i];
+            if(r->pid>0 && r->app_key && strcmp(r->app_key,key)==0) {
+                cage_choice_destroy(choice);close_picker(dual,route);open_picker(dual,route);return true;
+            }
+        }
+        size_t n=cage_choice_argc(choice);
+        char **argv=calloc(n+1,sizeof(*argv));
+        char *app_key=strdup(key);
+        bool ok=argv && app_key && n>0;
+        for(size_t i=0;ok && i<n;i++) { argv[i]=strdup(cage_choice_arg(choice,i));ok=argv[i]!=NULL; }
+        bool terminal=cage_choice_terminal(choice);
+        cage_choice_destroy(choice);
+        if(ok && terminal && !dual->server->terminal.program && !terminal_resolve(&dual->server->terminal)) {
+            terminal_finish(&dual->server->terminal);
+            dual->server->terminal=(struct cg_terminal){0};ok=false;
+        }
+        if(!ok) {
+            if(argv) {for(size_t i=0;i<n;i++) free(argv[i]);free(argv);}free(app_key);return true;
+        }
+        close_picker(dual,route);
+        free_route_args(route);free(route->app_key);
+        route->owned_argv=argv;route->argv=argv;route->app_key=app_key;route->terminal=terminal;
+        route->want_focus=true;route->replacement=true;
+        if(!spawn_route(dual,route,false)) open_picker(dual,route);
+    }
+    return true;
+}
+
 static int
 child_exited(int signal, void *data)
 {
@@ -300,16 +597,52 @@ child_exited(int signal, void *data)
 			continue;
 		}
 		route->pid = 0;
-		if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+		if (route->empty_timer) wl_event_source_timer_update(route->empty_timer, 0);
+		bool stopping = route->stopping;
+		route->stopping = false;
+
+		if (!stopping && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
 			dual->status = WEXITSTATUS(status);
-		} else if (WIFSIGNALED(status)) {
+		} else if (!stopping && WIFSIGNALED(status)) {
 			dual->status = 128 + WTERMSIG(status);
 		}
+		route->needs_picker = dual->picker_path != NULL;
 	}
 	if (!active) {
 		server_terminate(dual->server);
+		return 0;
+	}
+	for (size_t i = 0; i < dual->count; i++) {
+		struct cg_route *route = &dual->routes[i];
+		if (route->needs_picker) {
+			route->needs_picker = false;
+			route->want_focus = false;
+			if (output_by_name(dual->server, route->output)) {
+				wlr_log(WLR_DEBUG, "Opening application picker on %s", route->output);
+				open_picker(dual, route);
+			}
+		}
 	}
 	return 0;
+}
+
+static bool
+prepare_refill(struct cg_dual *dual)
+{
+	const char *keys = dual->app_keys;
+	for (size_t i = 0; keys && i < dual->count; i++) {
+		const char *end = strchr(keys, '\n');
+		if ((end != NULL) != (i + 1 < dual->count) || end == keys || !*keys) {
+			wlr_log(WLR_ERROR, "Application identities must match the number of routes");
+			return false;
+		}
+		dual->routes[i].app_key = end ? strndup(keys, end - keys) : strdup(keys);
+		if (!dual->routes[i].app_key) {
+			return false;
+		}
+		keys = end ? end + 1 : NULL;
+	}
+	return true;
 }
 
 bool
@@ -351,6 +684,19 @@ dual_start(struct cg_server *server, char *left[], char *right[])
 		dual->count = 2;
 		dual->routes[0] = (struct cg_route){.argv = left, .terminal = server->terminal_mode};
 		dual->routes[1] = (struct cg_route){.argv = right, .terminal = server->right_terminal};
+		if (dual->picker_path) {
+			dual->routes[0].owned_output = strdup(left_output->name);
+			dual->routes[1].owned_output = strdup(right_output->name);
+			if (!dual->routes[0].owned_output || !dual->routes[1].owned_output) {
+				return false;
+			}
+			dual->routes[0].output = dual->routes[0].owned_output;
+			dual->routes[1].output = dual->routes[1].owned_output;
+			dual->explicit_routes = true;
+		}
+	}
+	if (dual->picker_path && !prepare_refill(dual)) {
+		return false;
 	}
 	dual->server = server;
 	struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
@@ -359,33 +705,11 @@ dual_start(struct cg_server *server, char *left[], char *right[])
 		return false;
 	}
 	for (size_t i = 0; i < dual->count; i++) {
-		struct cg_route *route = &dual->routes[i];
-		pid_t pid = fork();
-		if (pid == 0) {
-			if ((dual->explicit_routes || i == 1) && setpgid(0, 0) < 0) {
-				wlr_log_errno(WLR_ERROR, "Unable to create application process group");
-				_exit(1);
-			}
-			sigset_t set;
-			sigemptyset(&set);
-			sigprocmask(SIG_SETMASK, &set, NULL);
-			if (i == 0 && (server->terminal_mode || server->safe_launch || server->right_terminal)) {
-				terminal_start_input_method();
-			}
-			if (route->terminal) {
-				terminal_exec(&server->terminal, route->argv);
-			} else {
-				execvp(route->argv[0], route->argv);
-				wlr_log_errno(WLR_ERROR, "Failed to start %s", route->argv[0]);
-			}
-			_exit(1);
-		}
-		if (pid < 0) {
-			wlr_log_errno(WLR_ERROR, "Unable to fork application");
+		bool attach = i == 0 && (server->terminal_mode || server->safe_launch || server->right_terminal);
+		dual->routes[i].owner = dual;
+		if (!spawn_route(dual, &dual->routes[i], attach)) {
 			return false;
 		}
-		route->pid = pid;
-		route->group = pid;
 	}
 	return true;
 }
@@ -397,12 +721,18 @@ dual_finish(struct cg_dual *dual)
 		wl_event_source_remove(dual->child_exit);
 	}
 	for (size_t i = 0; i < dual->count; i++) {
-		pid_t pid = dual->routes[i].pid;
+		struct cg_route *route = &dual->routes[i];
+		pid_t pid = route->pid;
+		if (route->empty_timer) wl_event_source_remove(route->empty_timer);
 		if (pid > 0) {
 			kill(pid, SIGKILL);
 			while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
 			}
 		}
+		close_picker(dual, route);
+		free(route->app_key);
+		free(route->owned_output);
+		free_route_args(route);
 	}
 	free(dual->routes);
 	for (size_t i = 0; i < dual->order_count; i++) {

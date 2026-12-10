@@ -1,29 +1,74 @@
-# Cage: a Wayland kiosk
+# Cagework
 
-<img src="https://www.hjdskes.nl/img/projects/cage/cage.svg" alt="Cage's logo" width="150px" align="right">
+**A minimal, application-centric Wayland compositor based on Cage.**
 
-This is Cage, a Wayland kiosk. A kiosk runs a single, maximized
-application.
+Your applications, your screens. No desktop required.
 
-This README is only relevant for development resources and instructions. For a
-description of Cage and installation instructions for end-users, please see
-[its project page](https://www.hjdskes.nl/projects/cage) and [the
-Wiki](https://github.com/cage-kiosk/cage/wiki/).
-See [the man page](./cage.1.scd) for a list of possible environment variables and run options.
+Cagework extends the simplicity of [Cage](https://github.com/cage-kiosk/cage)
+into a lightweight workspace for daily use. Start directly from a TTY, choose
+the applications you want to run, and assign each one to its own screen.
+Replace applications independently without restarting the rest of the session.
+There is no desktop shell or conventional window-management workflow to maintain.
 
-## Release signatures
+## Features
 
-Releases up to version 0.1.4 are signed with [6EBC43B1](http://keys.gnupg.net/pks/lookup?op=vindex&fingerprint=on&search=0x37C445296EBC43B1). Releases from 0.1.5 onwards are signed with
-[E88F5E48](https://keys.openpgp.org/search?q=34FF9526CFEF0E97A340E2E40FDE7BE0E88F5E48)
-All releases are published on [GitHub](https://github.com/cage-kiosk/cage/releases).
+- **Native Fcitx5 integration:** Wayland text-input-v3 and input-method-v2,
+  including an additional connection to an existing Fcitx5 instance.
+- **TTY application launcher:** Discover desktop applications, launch custom
+  commands, arrange screens, and save reusable application combinations.
+- **Independent multi-screen workspaces:** Assign applications to named outputs,
+  follow the pointer with keyboard focus, and replace applications independently.
+- **Built-in application picker:** Replace a closed application on its screen
+  using a Ratatui picker rendered directly into the compositor scene with
+  Pango/Cairo font rendering, rather than a separate terminal or GUI process.
+- **Session integration:** kmscon handoff, configurable terminal emulators,
+  inherited session settings, and optional wallet backend selection.
+- **Original kiosk mode:** Direct single-application launch remains available.
 
-## Building and running Cage
+## Quick start
 
-You can build Cage with the [meson](https://mesonbuild.com/) build system. It
-requires wayland, wlroots, and xkbcommon to be installed. Optionally, install
-scdoc for manual pages. Cage is currently based on branch 0.20 of wlroots.
+Build and start from a TTY:
 
-Simply execute the following steps to build Cage:
+```sh
+meson setup build
+meson compile -C build
+./build/cage
+```
+
+The project is named Cagework; the executable, configuration directories and
+existing command-line interface currently retain the `cage` name.
+
+| Shortcut | Action |
+| --- | --- |
+| Enter | Launch the current combination, or the selected app |
+| Right Arrow | Add an application to an available screen |
+| Ctrl+S | Save the current application combination |
+| Alt+Tab | Cycle between active screens |
+| Alt+F4 | Close the application on the current screen |
+| Alt+Esc | Exit the session (return to the launcher when started from it) |
+
+Closing one application opens the internal picker on that screen while other
+applications continue to run. Escape dismisses the picker; clicking the vacant
+assigned screen opens it again. When the last application exits, the TTY launcher
+returns. If an application remains running after its last window closes,
+Cagework sends SIGTERM to the launched process after a short grace period.
+
+## Project status
+
+Cagework is an early-stage fork tested on Linux with physical dual-screen
+kmscon sessions and headless multi-output tests. The launcher uses direct keyboard
+input rather than IME composition; ordinary Wayland applications can use Fcitx5.
+See [the man page](./cage.1.scd) for inherited options and the sections below
+for configuration.
+
+## Building and running
+
+You can build Cagework with the [meson](https://mesonbuild.com/) build system. It
+requires wayland, wlroots, xkbcommon, Pango/Cairo, GIO, and Cargo to be installed.
+Optionally, install scdoc for manual pages. Cagework is currently based on branch
+0.20 of wlroots.
+
+Build with:
 
 ```
 $ meson setup build
@@ -33,7 +78,7 @@ $ meson compile -C build
 By default, this builds a debug build. To build a release build, use `meson
 setup build --buildtype=release`.
 
-Cage comes with compile-time support for XWayland. To enable this, make sure
+Cagework comes with compile-time support for XWayland. To enable this, make sure
 that your version of wlroots is compiled with this option. Note that you'll
 need to have the XWayland binary installed on your system for this to work.
 
@@ -45,24 +90,35 @@ KMS+DRM backend. In debug mode (default build type with Meson), press
 <kbd>Alt</kbd>+<kbd>Esc</kbd> to quit. For more configuration options, see
 [Configuration](https://github.com/cage-kiosk/cage/wiki/Configuration).
 
-Cage is based on the annotated source of tinywl and rootston.
+Upstream Cage is based on the annotated source of tinywl and rootston.
 
 ## TTY launcher
 
-The optional Rust launcher uses Ratatui and GIO. Build it with
-`cargo build --release --manifest-path launcher/Cargo.toml`, then put
-`launcher/target/release/cage-launcher` alongside the Cage executable or on
-`PATH`. It needs Rust and the development files for GIO.
+Meson builds the Rust launcher as a static library and links it into Cage.
+When Cage is started without arguments from a TTY, the Cage process calls the
+Rust menu directly; there is no separate launcher process for the outer menu.
+Cage remains the supervisor and starts a compositor session as its child, so
+the menu can return after that session releases the display. Under kmscon the
+session child is still handed through `kmscon-launch-gui`.
+
+The `cage-launcher` executable remains as a standalone TTY-menu entry point.
+Per-output refill is rendered inside Cage by the same Rust library using
+Ratatui and Pango/Cairo font fallback. The Rust picker renders pixels into a
+wlroots scene buffer, handles keyboard events, and returns an owned selection
+through the C ABI. No picker process, terminal, or IPC is used. CJK display
+uses installed fonts; the internal menu accepts direct keyboard input, not
+IME composition. Ordinary applications retain Fcitx5 support.
 
 Run `cage` directly in the TTY. Tab/Shift+Tab switches Apps, Saved, Recent and
 Settings; the discovery tabs retain their own filters and cursor positions.
-In Apps, Enter launches the selected app on the primary output. Right Arrow
-adds it to the first connected, unoccupied slot in the launch sheet.
+In Apps, Enter launches the existing launch sheet directly, or the selected
+app on the primary output if the sheet is empty. Right Arrow adds the selected
+app to the first connected, unoccupied slot in the launch sheet.
 Shift+Right picks an output manually. Ctrl+N enters a custom command with the
 same keys. On the
-sheet, Delete clears a slot, M moves an existing app (swapping if occupied),
-and F4 reviews the launch. Ctrl+S in review saves it as a preset; Ctrl+E edits
-a saved placement back in the sheet. No preset is needed for a one-off launch.
+sheet, Delete clears a slot and M moves an existing app (swapping if occupied).
+Ctrl+S saves the sheet as a preset; Ctrl+E in a saved combination's review
+edits the placement back in the sheet. No preset is needed for a one-off launch.
 
 Settings contains Screens and Session Wallet. The Screens page (F2) edits only the physical left-to-right order
 and primary output. Move the selected connector with [ or ], choose the
@@ -81,6 +137,17 @@ kept under `${XDG_STATE_HOME:-$HOME/.local/state}/cage/launcher.json`.
 
 The menu runs before display handoff. Under kmscon it invokes
 `kmscon-launch-gui` after selection (set `CAGE_KMSCON=1` to force this).
+After the last application exits, it brings you back to the menu. In a
+multi-screen session started from the menu, closing one app while others
+are still running opens a compact internal picker on that screen. Move
+the pointer onto that screen, search, and press Enter
+to replace only that app. Esc leaves that screen empty temporarily; click the
+empty assigned output to reopen the picker. In multi-output mode keyboard
+focus follows the pointer across outputs; moving to an empty output clears
+keyboard focus. Alt+F4 closes the application on the current output (normal
+window close, or SIGTERM for a command without a mapped window). Alt+Esc
+still exits the whole session. Closing the last running app returns to the
+outer launcher.
 In a dual launch, Cage still refuses to launch either command when an output
 is missing. Manual commands such as `cage -- codex --next chromium` are
 unchanged.
@@ -189,16 +256,15 @@ is unaffected.
 Click a window or press Alt+Tab to switch focus. Closing one command leaves
 the other running; Alt+Escape ends the dual session.
 
-## Bugs
+## Issues and upstream
 
-For any bug, please [create an
-issue](https://github.com/cage-kiosk/cage/issues/new) on
-[GitHub](https://github.com/cage-kiosk/cage).
+Report Cagework-specific issues in this fork's issue tracker if enabled.
+For upstream documentation and releases, see the [Cage wiki](https://github.com/cage-kiosk/cage/wiki/)
+and [Cage releases](https://github.com/cage-kiosk/cage/releases).
+Upstream release signatures apply to upstream releases, not to Cagework builds.
 
 ## License
 
-Please see
-[LICENSE](https://github.com/cage-kiosk/cage/blob/master/LICENSE) on
-[GitHub](https://github.com/cage-kiosk/cage).
+Cagework retains Cage's MIT license. See [LICENSE](./LICENSE).
 
 Copyright © 2018-2020 Jente Hidskes <dev@hjdskes.nl>

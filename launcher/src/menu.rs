@@ -57,7 +57,12 @@ pub struct Menu {
     pending: Option<Pending>,
 }
 
-fn draw_list(frame: &mut Frame, area: Rect, items: Vec<ListItem<'_>>, selected: Option<usize>) {
+pub(crate) fn draw_list(
+    frame: &mut Frame,
+    area: Rect,
+    items: Vec<ListItem<'_>>,
+    selected: Option<usize>,
+) {
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(
         List::new(items)
@@ -68,12 +73,32 @@ fn draw_list(frame: &mut Frame, area: Rect, items: Vec<ListItem<'_>>, selected: 
     );
 }
 
+pub(crate) fn heading(label: impl Into<String>) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            " CAGE ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("  {}", label.into())),
+    ])
+}
+
 impl Menu {
     pub fn new(displays: Displays) -> Self {
         Self {
             displays,
             ..Self::default()
         }
+    }
+
+    pub fn session_finished(&mut self) {
+        self.step = Step::Browse;
+        self.slot_focus = false;
+        self.pending = None;
+        self.note = "会话已结束。可继续选应用，Esc 退出。".into();
     }
 
     fn slots(&self) -> Vec<String> {
@@ -91,10 +116,16 @@ impl Menu {
             return Vec::new();
         }
         let query = self.pages[self.tab].query.to_lowercase();
+        let selected: Vec<_> = self
+            .assignments
+            .iter()
+            .map(|slot| slot.app.selection_key())
+            .collect();
         let rows: Vec<_> = match self.tab {
             0 => apps
                 .iter()
                 .enumerate()
+                .filter(|(_, app)| !selected.iter().any(|key| app.matches_key(key)))
                 .map(|(i, app)| {
                     (
                         i,
@@ -181,19 +212,7 @@ impl Menu {
             Constraint::Length(1),
         ])
         .areas(area);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " CAGE ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  启动工作台"),
-            ])),
-            header,
-        );
+        frame.render_widget(Paragraph::new(heading("启动工作台")), header);
         frame.render_widget(
             Tabs::new(TABS)
                 .select(self.tab)
@@ -289,9 +308,17 @@ impl Menu {
                 if self.tab != 0 {
                     " Tab 换页   ↑↓ 选择   Enter 查看   F2 屏幕   F3 钱包"
                 } else if self.slot_focus {
-                    " ↑↓ 选屏   Enter 放下   M 移动   Del 清除   ← 返回   F4 启动清单"
+                    if self.pending.is_some() {
+                        " ↑↓ 选屏   Enter 放下   M 移动   Del 清除   ← 返回"
+                    } else {
+                        " ↑↓ 选屏   Enter 启动清单   M 移动   Del 清除   ← 返回   Ctrl+S 保存"
+                    }
                 } else {
-                    " Enter 开主屏   → 填首个空位   Shift+→ 选屏   Ctrl+N 命令   F4 启动清单"
+                    if self.assignments.is_empty() {
+                        " Enter 开主屏   → 填首个空位   Shift+→ 选屏   Ctrl+N 命令"
+                    } else {
+                        " Enter 启动清单   → 填首个空位   Shift+→ 选屏   Ctrl+N 命令   Ctrl+S 保存"
+                    }
                 }
             }
             Step::Wallet(index) => {
@@ -340,14 +367,21 @@ impl Menu {
         frame.render_widget(Paragraph::new(help_text).fg(Color::Gray), help);
     }
 
+    fn sheet_launch(&self) -> Option<Launch> {
+        if self.assignments.is_empty() {
+            return None;
+        }
+        let slots = self.slots();
+        let mut assignments = self.assignments.clone();
+        assignments.sort_by_key(|slot| slots.iter().position(|name| name == &slot.output));
+        Some(Launch::Routed { assignments })
+    }
+
     fn review_sheet(&mut self) {
         if self.assignments.is_empty() {
             self.note = "启动清单还是空的。先选应用，再按 → 添加。".into();
         } else {
-            let slots = self.slots();
-            let mut assignments = self.assignments.clone();
-            assignments.sort_by_key(|slot| slots.iter().position(|name| name == &slot.output));
-            self.step = Step::Review(Launch::Routed { assignments });
+            self.step = Step::Review(self.sheet_launch().unwrap());
         }
     }
 
@@ -373,6 +407,7 @@ impl Menu {
         }) {
             self.note = format!("{} → {output}", app.name);
             self.assignments.push(Assignment { output, app });
+            self.pages[0] = Page::default();
         } else if self.displays.connected.is_empty() {
             self.note = "没有可用屏幕。".into();
         } else {
@@ -399,6 +434,7 @@ impl Menu {
                         app,
                     });
                 }
+                self.pages[0] = Page::default();
             }
             Some(Pending::Move(source)) if source != target => {
                 for slot in &mut self.assignments {
@@ -500,9 +536,18 @@ impl Menu {
                         }
                         continue;
                     }
-                    if self.tab == 0 && key.code == KeyCode::F(4) {
-                        self.review_sheet();
+                    if self.tab == 0 && ctrl && key.code == KeyCode::Char('s') && self.pending.is_none() {
+                        if let Some(launch) = self.sheet_launch() {
+                            self.step = Step::Save(launch, String::new());
+                        } else {
+                            self.note = "启动清单还是空的。".into();
+                        }
                         continue;
+                    }
+                    if self.tab == 0 && key.code == KeyCode::Enter && self.pending.is_none() {
+                        if let Some(launch) = self.sheet_launch() {
+                            return Ok(Action::Start(launch));
+                        }
                     }
                     if self.tab == 0 && self.slot_focus {
                         let names = self.slots();

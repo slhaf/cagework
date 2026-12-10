@@ -41,6 +41,39 @@ wlroots        = dependency('wlroots-0.20', fallback: ['wlroots', 'wlroots'])
 wayland_server = dependency('wayland-server')
 xkbcommon      = dependency('xkbcommon')
 math           = cc.find_library('m')
+gio            = dependency('gio-2.0')
+gio_unix       = dependency('gio-unix-2.0')
+pangocairo     = dependency('pangocairo')
+pthread        = cc.find_library('pthread')
+dl             = cc.find_library('dl')
+rt             = cc.find_library('rt', required: false)
+util           = cc.find_library('util', required: false)
+
+cargo = find_program('cargo', native: true)
+sh = find_program('sh', native: true)
+launcher_archive = custom_target(
+  'cage-launcher-static',
+  input: files(
+    'launcher/Cargo.toml',
+    'launcher/Cargo.lock',
+    'launcher/src/lib.rs',
+    'launcher/src/main.rs',
+    'launcher/src/apps.rs',
+    'launcher/src/displays.rs',
+    'launcher/src/menu.rs',
+    'launcher/src/native_picker.rs',
+    'launcher/src/wallet.rs',
+  ),
+  output: ['libcage_launcher.a', 'cage-launcher'],
+  command: [
+    sh, '-c',
+    'CARGO_TARGET_DIR="$1" "$2" build --release --manifest-path "$3/launcher/Cargo.toml" && cp "$1/release/libcage_launcher.a" "$4" && cp "$1/release/cage-launcher" "$5"',
+    'sh', '@OUTDIR@/cargo-target', cargo.full_path(), meson.project_source_root(), '@OUTPUT0@', '@OUTPUT1@',
+  ],
+  build_by_default: true,
+  install: true,
+  install_dir: [false, get_option('bindir')],
+)
 
 have_xwayland = wlroots.get_variable(pkgconfig: 'have_xwayland', internal: 'have_xwayland') == 'true'
 
@@ -105,6 +138,8 @@ cage_sources = [
                  configuration: conf_data),
 ]
 
+
+
 if conf_data.get('CAGE_HAS_XWAYLAND', 0) == 1
   cage_sources += 'xwayland.c'
 endif
@@ -117,7 +152,16 @@ executable(
     wlroots,
     xkbcommon,
     math,
+    gio,
+    gio_unix,
+    pangocairo,
+    pthread,
+    dl,
+    rt,
+    util,
   ],
+  link_args: [launcher_archive[0].full_path()],
+  link_depends: launcher_archive[0],
   install: true,
 )
 

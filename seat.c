@@ -99,6 +99,13 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
 		struct wlr_surface *surface;
 		struct cg_view *view = desktop_view_at(server, lx, ly, &surface, &sx, &sy);
 		struct cg_view *current = seat_get_focus(seat);
+		if (!view && button == BTN_LEFT && server->dual.enabled) {
+			struct wlr_output *output = wlr_output_layout_output_at(server->output_layout, lx, ly);
+			if (dual_reopen_output(&server->dual, output)) {
+				seat_set_focus(seat, NULL);
+				return;
+			}
+		}
 		if (view == current) {
 			return;
 		}
@@ -265,14 +272,36 @@ handle_modifier_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, struc
 static bool
 handle_keybinding(struct cg_server *server, xkb_keysym_t sym)
 {
+	if (sym == XKB_KEY_F4) {
+		struct cg_view *focused = seat_get_focus(server->seat);
+		if (server->dual.enabled) {
+			struct wlr_output *output = focused ? view_output(focused) :
+				(server->dual.menu_focus ? output_by_name(server, server->dual.menu_focus->output) : NULL);
+			if (server->seat->seat->capabilities & WL_SEAT_CAPABILITY_POINTER) {
+				output = wlr_output_layout_output_at(server->output_layout,
+					server->seat->cursor->x, server->seat->cursor->y);
+			}
+			dual_stop_output(&server->dual, output);
+		} else if (focused) {
+			focused->impl->close(focused);
+		}
+		return true;
+	}
 	if (sym == XKB_KEY_Tab && server->dual.enabled) {
 		struct cg_view *focused = seat_get_focus(server->seat);
 		struct cg_view *view;
 		if (server->dual.explicit_routes) {
 			size_t count = server->dual.count;
-			size_t current = focused ? view_route_index(focused) : count - 1;
-			for (size_t offset = 1; offset < count + !focused; offset++) {
+			size_t current = server->dual.menu_focus ? (size_t)(server->dual.menu_focus - server->dual.routes) :
+				(focused ? view_route_index(focused) : count - 1);
+			for (size_t offset = 1; offset <= count; offset++) {
 				size_t index = (current + offset) % count;
+				struct cg_route *route = &server->dual.routes[index];
+				if (route->menu && output_by_name(server, route->output)) {
+					seat_set_focus(server->seat, NULL);
+					server->dual.menu_focus = route;
+					return true;
+				}
 				wl_list_for_each (view, &server->views, link) {
 					if (view_route_index(view) == index && view_output(view)) {
 						seat_set_focus(server->seat, view);
@@ -340,6 +369,12 @@ handle_key_event(struct wlr_keyboard *keyboard, struct cg_seat *seat, struct wl_
 		}
 	}
 
+	if (!handled && seat->server->dual.menu_focus) {
+		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && nsyms > 0) {
+			dual_picker_key(&seat->server->dual, syms[0], xkb_keysym_to_utf32(syms[0]), modifiers & WLR_MODIFIER_CTRL);
+		}
+		handled = true;
+	}
 	if (!handled) {
 		struct cg_text_input_relay *relay = &seat->server->text_input;
 		/* The input method may forward unhandled keys through its own
@@ -696,6 +731,9 @@ static void
 process_cursor_motion(struct cg_seat *seat, uint32_t time_msec, double dx, double dy, double dx_unaccel,
 		      double dy_unaccel)
 {
+	if (seat->server->dual.enabled && (dx != 0 || dy != 0)) {
+		seat_focus_cursor_output(seat);
+	}
 	double sx, sy;
 	struct wlr_seat *wlr_seat = seat->seat;
 	struct wlr_surface *surface = NULL;
@@ -993,7 +1031,15 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
 	struct wlr_seat *wlr_seat = seat->seat;
 	struct cg_view *prev_view = seat_get_focus(seat);
 
-	if (!view || prev_view == view) {
+	if (prev_view == view) {
+		return;
+	}
+	if (view) server->dual.menu_focus = NULL;
+	if (!view) {
+		if (prev_view) {
+			view_activate(prev_view, false);
+		}
+		wlr_seat_keyboard_notify_clear_focus(wlr_seat);
 		return;
 	}
 
@@ -1047,4 +1093,36 @@ seat_center_cursor(struct cg_seat *seat)
 	struct wlr_box layout_box;
 	wlr_output_layout_get_box(seat->server->output_layout, NULL, &layout_box);
 	wlr_cursor_warp(seat->cursor, NULL, layout_box.width / 2, layout_box.height / 2);
+}
+
+void
+seat_focus_cursor_output(struct cg_seat *seat)
+{
+	struct cg_server *server = seat->server;
+	struct wlr_output *output = wlr_output_layout_output_at(server->output_layout,
+		seat->cursor->x, seat->cursor->y);
+	if (dual_focus_picker(&server->dual, output)) {
+		seat_set_focus(seat, NULL);
+		return;
+	}
+	struct cg_view *focused = seat_get_focus(seat);
+	if (focused && output && view_output(focused) == output) {
+		return;
+	}
+	double sx, sy;
+	struct wlr_surface *surface = NULL;
+	struct cg_view *view = desktop_view_at(server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
+	if (view && output && view_output(view) == output) {
+		seat_set_focus(seat, view);
+		return;
+	}
+	if (output) {
+		wl_list_for_each (view, &server->views, link) {
+			if (view->scene_tree->node.enabled && view_output(view) == output) {
+				seat_set_focus(seat, view);
+				return;
+			}
+		}
+	}
+	seat_set_focus(seat, NULL);
 }
